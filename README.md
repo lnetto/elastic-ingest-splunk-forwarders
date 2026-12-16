@@ -103,8 +103,9 @@ FROM logs-splunk.s2s-default | STATS events = COUNT(*) BY splunk.host, splunk.so
 
 Events land in `logs-splunk.s2s-default`. `message` is the event as the forwarder sent it; host, source,
 sourcetype, index and channel come from the S2S protocol into `splunk.*`. `agent.type` is the
-sender's product as Splunk names it, `splunkforwarder` or `splunk`; events a heavy forwarder relays keep the
-originating forwarder's over TCP, and carry the heavy forwarder's (`splunk`) over HTTP. `event.module` is `splunk_forwarders`: the plugin that received it. Nothing is lost when
+sender's product as Splunk names it, `splunkforwarder` or `splunk`; events a heavy forwarder relays, over TCP or
+HTTP, carry the heavy forwarder's (`splunk`): Splunk passes on no field naming the originating product. `splunk.host`
+is still the originating host. `event.module` is `splunk_forwarders`: the plugin that received it. Nothing is lost when
 Elasticsearch is busy: the forwarder keeps a batch until it is all indexed, and a resend never duplicates.
 Parse in the `logs-splunk.s2s@custom` ingest pipeline, which the plugin's default pipeline calls for every event.
 An event Elasticsearch rejects (your pipeline fails, a mapping conflict) is not resent: it goes to the stream's

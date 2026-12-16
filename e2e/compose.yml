@@ -1,0 +1,74 @@
+# Elasticsearch with the plugin baked in (e2e/run.sh builds ES_IMAGE from docker/Dockerfile), and the
+# Splunk forwarders that send to it. The forwarders start once per run; es is recreated for every
+# Elasticsearch version under the same service name, so their outputs.conf (uri = http://es:9200)
+# never changes. Only 9200 is published, on an ephemeral 127.0.0.1 port.
+x-splunk: &splunk
+  environment:
+    SPLUNK_START_ARGS: --accept-license
+    SPLUNK_GENERAL_TERMS: --accept-sgt-current-at-splunk-com
+    SPLUNK_PASSWORD: ${SPLUNK_PASSWORD:-e2e-splunk-pw}
+  # run.sh copies /e2e/apps/* into etc/apps once splunkd is up (the image's setup chowns
+  # $SPLUNK_HOME recursively, so nothing is mounted inside it); /e2e/data holds the monitored files
+  restart: "no"
+
+services:
+  es:
+    image: ${ES_IMAGE:?run through e2e/run.sh}
+    environment:
+      discovery.type: single-node
+      ELASTIC_PASSWORD: ${ES_PASSWORD}
+      xpack.security.http.ssl.enabled: "false"
+      xpack.license.self_generated.type: trial
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+      # README "Set up": forwarders arrive as this privilege-less anonymous user
+      xpack.security.authc.anonymous.username: s2s_anonymous
+      xpack.security.authc.anonymous.roles: splunk_forwarders_anonymous
+      xpack.security.authc.anonymous.authz_exception: "false"
+      # also PUT as a cluster setting, as the README says; here too so that the forwarders, which
+      # resend while es starts, get 503 (no key yet) rather than 403 before that PUT
+      splunk_forwarders.token_sha256: e2e=${TOKEN_SHA:-}
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+    ports: ["127.0.0.1::9200"]
+
+  # universal forwarder -> [httpout] -> es
+  uf:
+    <<: *splunk
+    image: splunk/universalforwarder:${SPLUNK_VERSION:-10.6.2.5}
+    hostname: e2e-uf
+    volumes:
+      - ${E2E_WORK:?run through e2e/run.sh}/splunk/uf:/e2e/apps:ro
+      - ${E2E_WORK}/data/uf:/e2e/data:ro
+
+  # heavy forwarder (Splunk Enterprise, indexAndForward index = false) -> [httpout] -> es;
+  # also receives uf2 on [splunktcp://9997] and uf3 on its HEC, :8088
+  hf:
+    <<: *splunk
+    image: splunk/splunk:${SPLUNK_VERSION:-10.6.2.5}
+    hostname: e2e-hf
+    environment:
+      SPLUNK_START_ARGS: --accept-license
+      SPLUNK_GENERAL_TERMS: --accept-sgt-current-at-splunk-com
+      SPLUNK_PASSWORD: ${SPLUNK_PASSWORD:-e2e-splunk-pw}
+      SPLUNK_HEC_TOKEN: ${HEC_TOKEN:-}
+      SPLUNK_HEC_SSL: "false"
+    volumes:
+      - ${E2E_WORK}/splunk/hf:/e2e/apps:ro
+      - ${E2E_WORK}/data/hf:/e2e/data:ro
+
+  # universal forwarder -> [tcpout] hf:9997 -> heavy forwarder -> [httpout] -> es
+  uf2:
+    <<: *splunk
+    image: splunk/universalforwarder:${SPLUNK_VERSION:-10.6.2.5}
+    hostname: e2e-uf2
+    volumes:
+      - ${E2E_WORK}/splunk/uf2:/e2e/apps:ro
+      - ${E2E_WORK}/data/uf2:/e2e/data:ro
+
+  # universal forwarder -> [httpout] hf:8088 (S2S over HTTP to its HEC) -> heavy forwarder -> [httpout] -> es
+  uf3:
+    <<: *splunk
+    image: splunk/universalforwarder:${SPLUNK_VERSION:-10.6.2.5}
+    hostname: e2e-uf3
+    volumes:
+      - ${E2E_WORK}/splunk/uf3:/e2e/apps:ro
+      - ${E2E_WORK}/data/uf3:/e2e/data:ro

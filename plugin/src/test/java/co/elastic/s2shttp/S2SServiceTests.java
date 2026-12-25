@@ -37,4 +37,16 @@ class S2SServiceTests {
             assertEquals(RequestInfo.sha256("good"), r.tokenSha256(), header);
         }
     }
+
+    /** Warnings a sender can cause with every request are logged once a minute, not once a request. */
+    @Test
+    void warningsASenderCausesAreLoggedOnceAMinute() {
+        S2SService.Throttle t = new S2SService.Throttle();
+        long now = 1_790_000_000_000L;
+        assertEquals(true, t.ready(now));
+        assertEquals(false, t.ready(now + 1));
+        assertEquals(false, t.ready(now + 60_000));
+        assertEquals(true, t.ready(now + 60_001));
+        assertEquals(false, t.ready(now + 60_002));
+    }
 }

@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongPredicate;
 
 /** Token check, decoding and event assembly behind the REST endpoint. */
@@ -39,6 +40,21 @@ final class S2SService {
     static final String CONTINUATION = "^[ \\t]";
     static final int MAX_EVENT_BYTES = 1024 * 1024;
     static final int MAX_ERROR_BODY_BYTES = 10 * 1024 * 1024;
+
+    /**
+     * Lets a warning through once a minute, as the indexer's key warnings are: a sender, or a cluster in
+     * trouble, can cause one with every request.
+     */
+    static final class Throttle {
+        private final AtomicLong last = new AtomicLong();
+
+        boolean ready(long now) {
+            long l = last.get();
+            return now - l > 60_000 && last.compareAndSet(l, now);
+        }
+    }
+
+    private final Throttle undecodableWarning = new Throttle();
 
     final S2SIndexer indexer;
     final MemoryGuard memory;
@@ -103,7 +119,6 @@ final class S2SService {
         } catch (S2SDecoder.NoRoom e) {
             return null;
         } catch (S2SDecoder.S2SFormatException e) {
-            logger.warn("splunk_forwarders: undecodable payload from {} ({} bytes, {} events recovered): {}", remote, body.length(), e.partialBatch().events().size(), e.getMessage());
             batch = e.partialBatch();
             error = e.getMessage();
         }
@@ -116,11 +131,14 @@ final class S2SService {
         } catch (S2SDecoder.NoRoom e) {
             return null;
         }
-        if (error == null && assembler.error() != null) {
+        if (error == null) {
             error = assembler.error();
-            logger.warn("splunk_forwarders: undecodable payload from {} ({} bytes, {} events recovered): {}", remote, body.length(), docs.size(), error);
         }
         if (error != null) {
+            if (undecodableWarning.ready(now)) {
+                // every one of them is indexed as an error document: this is only a pointer to those
+                logger.warn("splunk_forwarders: undecodable payload from {} ({} bytes, {} events recovered): {}; logged once a minute", remote, body.length(), docs.size(), error);
+            }
             String b64 = body.length() <= MAX_ERROR_BODY_BYTES ? Base64.getEncoder().encodeToString(BytesReference.toBytes(body)) : null;
             docs.add(new EventAssembler.Doc(null, null, null, null, null, now, null,
                 "splunk_forwarders: undecodable forwarder payload: " + error, Map.of(), remote, null, request, 0, 0, error, b64));

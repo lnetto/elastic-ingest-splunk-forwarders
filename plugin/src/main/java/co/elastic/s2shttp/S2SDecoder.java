@@ -117,13 +117,37 @@ public final class S2SDecoder {
         }
     }
 
+    /** Longest message of an {@link S2SFormatException}. */
+    static final int MAX_MESSAGE = 300;
+
+    /**
+     * A message that may quote the sender (a metric's name, say), fit to log and to index: cut to
+     * {@link #MAX_MESSAGE} characters, and control characters and line separators replaced, so it can't
+     * fill the log or start what looks like a log line of its own.
+     */
+    static String printable(String msg) {
+        if (msg == null) {
+            return null;
+        }
+        int end = Math.min(msg.length(), MAX_MESSAGE);
+        if (end < msg.length() && Character.isHighSurrogate(msg.charAt(end - 1))) {
+            end--; // not half a character
+        }
+        StringBuilder b = new StringBuilder(end + 3);
+        for (int i = 0; i < end; i++) {
+            char c = msg.charAt(i);
+            b.append(Character.isISOControl(c) || c == '\u2028' || c == '\u2029' ? '?' : c);
+        }
+        return end < msg.length() ? b.append("...").toString() : b.toString();
+    }
+
     private S2SDecoder() {}
 
     public static final class S2SFormatException extends Exception {
         private Batch partialBatch = new Batch(List.of(), 0);
 
         S2SFormatException(String msg) {
-            super(msg);
+            super(printable(msg));
         }
 
         /** What was decoded before the failure; the payload is sequential, so its events are complete. */

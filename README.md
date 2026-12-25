@@ -60,13 +60,18 @@ Give the plugin a key to write with, and store its `encoded` value in the keysto
 
 ```
 POST _security/api_key
-{"name":"splunk-forwarders","role_descriptors":{"writer":{"indices":[{"names":["logs-*-*","metrics-*-*"],"privileges":["create_doc","auto_configure"]}]}}}
+{"name":"splunk-forwarders","role_descriptors":{"writer":{"indices":[{"names":["logs-splunk.s2s-*","metrics-splunk.s2s-*"],"privileges":["create_doc","auto_configure"]}]}}}
 ```
 
-Create a token. Elasticsearch stores only its SHA-256; the name becomes `splunk.token_name`:
+The key can write the plugin's own streams and nothing else. A target, or a `reroute` destination, outside
+`logs-splunk.s2s-*` and `metrics-splunk.s2s-*` needs its name added to the key's `names`.
+
+Create a token. Elasticsearch stores only its SHA-256; the name becomes `splunk.token_name`. The token must be
+random, 128 bits or more as here, never a word or a name: the fingerprint is readable in the cluster settings, and a
+token that can be guessed can be found from it.
 
 ```bash
-TOKEN=$(python3 -c "import uuid; print(uuid.uuid4())"); printf %s "$TOKEN" | sha256sum
+TOKEN=$(python3 -c "import uuid, secrets; print(uuid.UUID(bytes=secrets.token_bytes(16)))"); printf %s "$TOKEN" | sha256sum
 ```
 
 ```
@@ -112,6 +117,13 @@ An event Elasticsearch rejects (your pipeline fails, a mapping conflict) is not 
 failure store, `logs-splunk.s2s-default::failures`, on by default for `logs-*-*`; with the failure store off it is
 dropped, with a warning in the Elasticsearch log.
 
+A request body that doesn't decode is not resent either: the events before the problem are indexed, and the body
+is kept (up to 10 MB) in a document with `event.kind: pipeline_error`. That includes what no forwarder sends: a body
+that inflates to more than 64 MB, an event with more than 100,000 indexed fields, or with extracted fields more than
+four times its text (plus 64 KB), and a record of raw text whose indexed fields, repeated on each of its lines,
+come to more than 64 MB. A request the node has no memory for is answered 503, and the forwarder resends it.
+Warnings about such requests are logged once a minute, not once a request.
+
 `@timestamp` is Splunk's `_time` (also in `splunk.time`) for events the forwarder parsed: `INDEXED_EXTRACTIONS`,
 and everything a heavy forwarder sends. For raw text a universal forwarder sends, Splunk finds the time at the
 indexer, so `@timestamp` is when the forwarder read the line: parse the event's own time in your pipeline.
@@ -153,7 +165,12 @@ target outside `logs-splunk.s2s-*`, such as `logs-splunk.{sourcetype}-default`, 
 template instead: every indexed field becomes a field of its own, and of the `@custom` pipelines only `logs@custom`
 runs, not `logs-splunk.s2s@custom`.
 
+With a placeholder, whoever holds a token picks the stream: the forwarder sets the sourcetype and the index, and
+every new value creates a data stream. Use one only where the key is scoped as narrowly as the target, as
+`logs-splunk.s2s-*` above is for `logs-splunk.s2s-{sourcetype}`.
+
 ```
+# the key must be able to write it: add "logs-myapp-default" to its names
 PUT _cluster/settings
 {"persistent":{"splunk_forwarders.target":"logs-myapp-default"}}
 

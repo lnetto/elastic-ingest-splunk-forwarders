@@ -83,16 +83,19 @@ final class S2SService {
 
     /**
      * As above, reading the body in place. With a reservation, its size follows the inflated body
-     * ({@link MemoryGuard#PER_INFLATED_BYTE}) and grows with every record and event made from it
-     * ({@link S2SDecoder#PER_RECORD}, {@link EventAssembler#PER_EVENT}) and with their fields: a body of
-     * tiny events takes far more heap than its size. Null means no room for it: answer busy.
+     * ({@link MemoryGuard#PER_INFLATED_BYTE}), while it inflates and after, and grows with every record
+     * and event made from it ({@link S2SDecoder#PER_RECORD}, {@link EventAssembler#PER_EVENT}) and with
+     * their fields: a body of tiny events takes far more heap than its size. Null means no room for it:
+     * answer busy.
      */
     List<EventAssembler.Doc> decode(BytesReference body, String remote, String remoteAddress, Map<String, String> headers, MemoryGuard.Reservation memory) {
         long now = System.currentTimeMillis();
         S2SDecoder.Batch batch;
         String error = null;
         try {
-            byte[] inflated = S2SDecoder.inflate(body);
+            // the reservation follows the output as it inflates, so a body that turns out too large stops there
+            byte[] inflated = S2SDecoder.inflate(body, memory == null ? total -> true
+                : total -> memory.atLeast(body.length() + MemoryGuard.PER_INFLATED_BYTE * total));
             if (memory != null && memory.resize(body.length() + (long) MemoryGuard.PER_INFLATED_BYTE * inflated.length) == false) {
                 return null;
             }

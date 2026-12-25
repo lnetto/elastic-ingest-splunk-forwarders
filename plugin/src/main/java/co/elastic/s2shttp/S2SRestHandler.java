@@ -65,8 +65,8 @@ final class S2SRestHandler implements RestHandler {
             return;
         }
         ReleasableBytesReference body = request.hasContent() ? request.content() : ReleasableBytesReference.empty();
-        // Reserve heap before inflating (the compressed size times a typical ratio), then the decoder
-        // resizes it to the inflated size; it is released once the forwarder has its answer.
+        // Reserve heap before inflating (the compressed size times a typical ratio); the reservation then
+        // follows the output as it inflates, and it is released once the forwarder has its answer.
         MemoryGuard.Reservation memory = svc.memory.reserve();
         long beforeInflate = body.length() + Math.min(S2SDecoder.MAX_INFLATED, body.length() * 6L);
         if (memory.resize(beforeInflate) == false) {

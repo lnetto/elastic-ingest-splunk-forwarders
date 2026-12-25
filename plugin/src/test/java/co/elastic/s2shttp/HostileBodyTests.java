@@ -144,4 +144,30 @@ class HostileBodyTests {
         assertEquals(5_000, ok.size());
         assertTrue(ok.stream().allMatch(d -> d.error() == null));
     }
+
+    /** The reservation follows the output while a body inflates: one it can't cover stops there, not once it is all in memory. */
+    @Test
+    void inflatedBytesAreReservedAsTheyGrow() throws Exception {
+        byte[] body = new S2SBodies().meta(0).events(1, "x".repeat(4 * 1024 * 1024)).body(); // 4 MB from 4 KB
+        assertTrue(body.length < 16 * 1024, body.length + " bytes");
+        AtomicLong most = new AtomicLong();
+        assertThrows(S2SDecoder.NoRoom.class, () -> S2SDecoder.inflate(new BytesArray(body), total -> {
+            most.set(total);
+            return total <= 256 * 1024;
+        }));
+        assertTrue(most.get() > 256 * 1024 && most.get() <= 1024 * 1024, "stopped when asking for " + most.get());
+        byte[] inflated = S2SDecoder.inflate(new BytesArray(body), total -> {
+            most.set(total);
+            return true;
+        });
+        assertTrue(inflated.length > 4 * 1024 * 1024 && most.get() >= inflated.length, inflated.length + " inflated, asked for " + most.get());
+
+        MemoryGuard g = new MemoryGuard(null, 1024 * 1024);
+        try (MemoryGuard.Reservation other = g.reserve(); MemoryGuard.Reservation r = g.reserve()) {
+            assertTrue(other.resize(1)); // another request in flight: the budget applies
+            assertTrue(r.resize(body.length * 7L), "what the handler reserves before inflating");
+            assertEquals(null, new S2SService(Settings.EMPTY, null, null).decode(new BytesArray(body), "r", null, Map.of(), r), "busy");
+        }
+        assertEquals(0, g.reserved());
+    }
 }

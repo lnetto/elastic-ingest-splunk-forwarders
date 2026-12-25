@@ -18,14 +18,16 @@ import java.util.zip.Inflater;
 
 /**
  * Decoder for the S2S payload a Universal Forwarder POSTs to {@code /services/collector/s2s}.
- * The wire format of forwarders 8.1 - 10.4, summarised:
+ * The wire format of forwarders 8.1 - 10.6, summarised:
  *
  * <pre>
  * body   = 0xf9 zlib(records)            zlib stream is sync-flushed, never finished
  * 0xff   timezone   str
  * 0xfe   meta       id nstr(source::) nstr(host::) nstr(sourcetype::) nstr(channel) n str*n
  * 0xf8   meta       1 id ... as 0xfe; heavy forwarders, for data cloned to more than one output (their events carry a CLONE_CHANNEL field)
- * 0xfc   event      metaId flags [streamId offset seq time]  nfields field* str(raw)
+ * 0xfc   event      metaId flags [streamId offset seq] [time]  nfields field* str(raw)
+ *                   flags 0x02: the stream block; 0x08: the time. Nearly every event has both or neither;
+ *                   a forwarder's own telemetry (source telemetry_api) has the stream and no time
  *                   flags 0 with no fields: a heavy forwarder's marker record, with no raw at all
  * field  tag is a varint; kind 4 ((tag >> 2) & 7) is a metric measurement: str(metric_name:NAME)
  *        offset [digits decimals]
@@ -42,7 +44,9 @@ public final class S2SDecoder {
     static final int OP_EVENT = 0xfc;
     static final int OP_META_CLONE = 0xf8;
 
-    static final int F_TIME_OR_STREAM = 0x0a;
+    static final int F_STREAM = 0x02;
+    static final int F_TIME = 0x08;
+    static final int F_TIME_OR_STREAM = F_STREAM | F_TIME;
     static final int F_STRUCTURED = 0x40;
     static final int F_METRIC = 0x10000;
 
@@ -287,10 +291,12 @@ public final class S2SDecoder {
         }
         int flags = (int) r.uvarint();
         long streamId = 0, offset = -1, seq = -1, timeSec = -1;
-        if ((flags & F_TIME_OR_STREAM) != 0) {
+        if ((flags & F_STREAM) != 0) {
             streamId = r.uvarint();
             offset = r.uvarint();
             seq = r.uvarint();
+        }
+        if ((flags & F_TIME) != 0) {
             timeSec = r.uvarint();
         }
         int nfields = r.len();

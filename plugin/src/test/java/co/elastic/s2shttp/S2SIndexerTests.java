@@ -351,6 +351,35 @@ class S2SIndexerTests {
         assertEquals(S2SIndexer.docId(at(7, 512, 1_000, "a line")), S2SIndexer.docId(at(7, 512, 86_401_000, "a line")));
     }
 
+    /**
+     * An event the forwarder sent without a time (its telemetry) is indexed at the time it arrived, and
+     * that is no part of its id: a resend arrives later and must still be the same event.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void eventWithoutATimeKeepsItsIdWhenResent() throws Exception {
+        S2SService svc = new S2SService(org.elasticsearch.common.settings.Settings.builder().put("node.name", "n").build(), null, null);
+        byte[] body = S2SDecoderTests.telemetryBody();
+        List<EventAssembler.Doc> first = svc.decode(body, "r", null, Map.of());
+        assertEquals(1, first.size());
+        EventAssembler.Doc d = first.get(0);
+        assertEquals(null, d.error());
+        assertTrue(d.message().startsWith("{\"component\":\"usage.python\""), d.message());
+        assertEquals("_introspection", d.index());
+        assertEquals(null, d.splunkTimeMillis());
+        assertTrue(Math.abs(d.timeMillis() - System.currentTimeMillis()) < 60_000, "received now");
+        Thread.sleep(5);
+        List<EventAssembler.Doc> resent = svc.decode(body, "r", null, Map.of());
+        assertTrue(resent.get(0).timeMillis() > d.timeMillis());
+        assertEquals(S2SIndexer.docIds(first), S2SIndexer.docIds(resent));
+        // splunk_forwarders.metadata: full records the stream it has, and no time
+        Map<String, Object> s2s = (Map<String, Object>) ((Map<String, Object>) S2SIndexer.toSource(d).get("splunk")).get("s2s");
+        assertEquals("0", s2s.get("stream_id"));
+        assertEquals(0L, s2s.get("offset"));
+        assertEquals(1L, s2s.get("seq"));
+        assertFalse(s2s.containsKey("time"));
+    }
+
     /** The same text twice in one request, same time and no position, is two events. */
     @Test
     void repeatsWithinARequestKeepTheirOwnIds() {

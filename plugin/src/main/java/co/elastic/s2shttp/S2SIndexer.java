@@ -326,7 +326,8 @@ final class S2SIndexer {
      * source (stream, byte offset, sequence, line), plus its text: long lines split into several events
      * share a position. Records without a position fall back to the time: those with none at all, and
      * those that read from no file (stream 0, offset 0: splunkd's stderr, a heavy forwarder's audittrail),
-     * whose text can repeat any day. The token is part of it: a sender with another token can't send an
+     * whose text can repeat any day. An event sent without a time (a forwarder's telemetry) has only its
+     * text and sequence: the time it is given is when it arrived, and a resend arrives later. The token is part of it: a sender with another token can't send an
      * event with the same id first and so have this one skipped as already indexed. Error documents get none.
      */
     static String docId(EventAssembler.Doc d) {
@@ -335,7 +336,8 @@ final class S2SIndexer {
             return null;
         }
         boolean inFile = r.offset() > 0 || r.offset() == 0 && r.streamId() != 0;
-        String position = inFile ? r.streamId() + ":" + r.offset() + ":" + r.seq() : "t" + d.timeMillis() + ":" + r.seq();
+        // without a time of its own the event's is when it arrived, which a resend changes
+        String position = inFile ? r.streamId() + ":" + r.offset() + ":" + r.seq() : "t" + (r.hasTime() ? d.timeMillis() : "") + ":" + r.seq();
         String token = d.request() == null ? null : d.request().tokenSha256();
         String key = String.join("\0", String.valueOf(token), String.valueOf(d.host()), String.valueOf(d.source()), String.valueOf(d.sourcetype()),
             String.valueOf(d.index()), position, Integer.toString(d.recordLine()), d.message());
@@ -434,10 +436,12 @@ final class S2SIndexer {
             }
             Map<String, Object> s2s = new HashMap<>();
             s2s.put("flags", rec.flags());
-            if (rec.timeSec() >= 0) {
+            if (rec.offset() >= 0) {
                 s2s.put("stream_id", Long.toUnsignedString(rec.streamId()));
                 s2s.put("offset", rec.offset());
                 s2s.put("seq", rec.seq());
+            }
+            if (rec.timeSec() >= 0) {
                 s2s.put("time", rec.timeSec());
             }
             if (rec.dateParts().isEmpty() == false) {

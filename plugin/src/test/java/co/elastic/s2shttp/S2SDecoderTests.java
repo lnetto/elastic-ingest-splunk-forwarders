@@ -55,7 +55,8 @@ class S2SDecoderTests {
                     assertTrue(e.host() != null && e.host().isEmpty() == false, bin.toString());
                     assertTrue(e.sourcetype() != null && e.source() != null, bin.toString());
                     if (e.done() == false) {
-                        assertTrue(e.hasTime(), bin + " " + e.sourcetype());
+                        // all but an event sent without one (a forwarder's telemetry)
+                        assertTrue(e.hasTime() || (e.flags() & S2SDecoder.F_TIME) == 0, bin + " " + e.sourcetype());
                         assertTrue(e.index() != null, bin.toString());
                     }
                 }
@@ -204,6 +205,49 @@ class S2SDecoderTests {
         assertTrue(text.startsWith("{\"datetime\":"), text);
         assertEquals("INFO", m.fields().get("log_level"));
         assertTrue(events.stream().anyMatch(e -> "cisco:asa".equals(e.sourcetype()) || "splunkd".equals(e.sourcetype())));
+    }
+
+    /** A body cut down to three records a 10.6.2.5 universal forwarder sent: a meta, its telemetry event, and the stream's done marker. */
+    static byte[] telemetryBody() throws IOException {
+        try (java.io.InputStream in = S2SDecoderTests.class.getResourceAsStream("/bodies/uf-10.6.2.5-telemetry-no-time.bin")) {
+            return in.readAllBytes();
+        }
+    }
+
+    /**
+     * An event can carry its stream (id, offset, sequence) and no time: flags 0x02 without 0x08, three
+     * varints where the others have four. The forwarder's own telemetry (source telemetry_api) is sent so.
+     */
+    @Test
+    void eventWithAStreamAndNoTime() throws Exception {
+        List<S2SDecoder.Event> events = S2SDecoder.decode(telemetryBody());
+        assertEquals(2, events.size());
+        S2SDecoder.Event e = events.get(0);
+        assertEquals(0x23, e.flags());
+        assertEquals("telemetry_api", e.source());
+        assertEquals("e2e-uf", e.host());
+        assertEquals("splunk_telemetry", e.sourcetype());
+        assertNull(e.channel());
+        assertEquals("_introspection", e.index());
+        assertEquals(Map.of("_MetaData:Index", "_introspection"), e.meta());
+        assertTrue(e.fields().isEmpty(), e.fields().toString());
+        assertEquals(0, e.streamId());
+        assertEquals(0, e.offset());
+        assertEquals(1, e.seq());
+        assertFalse(e.hasTime());
+        assertEquals(-1, e.timeSec());
+        assertFalse(e.structured());
+        assertFalse(e.done());
+        String raw = new String(e.raw(), StandardCharsets.UTF_8);
+        assertEquals(459, e.raw().length);
+        assertTrue(raw.startsWith("{\"component\":\"usage.python\",\"type\":\"event\",\"optInRequired\":1,\"data\":{\"scriptPath\":"), raw);
+        assertTrue(raw.endsWith("}") && raw.contains("\"splunkVersion\":\"10.6.2.5\""), raw);
+        // the whole text is one JSON object: nothing of the record's framing was taken for text, or the other way round
+        Map<String, Object> json = XContentHelper.convertToMap(JsonXContent.jsonXContent, raw, false);
+        assertEquals("usage.python", json.get("component"));
+        assertEquals(1798198206, json.get("timestamp"));
+        assertTrue(events.get(1).done(), "then the stream's done marker");
+        assertEquals(0x201, events.get(1).flags());
     }
 
     @Test

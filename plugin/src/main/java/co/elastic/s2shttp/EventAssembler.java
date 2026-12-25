@@ -59,9 +59,10 @@ final class EventAssembler {
 
     private final Pattern continuation;
     private final int maxEventBytes;
-    private final LongPredicate room;
+    private final S2SDecoder.Charge charge;
+    private final S2SIndexer.Sizer sizer = new S2SIndexer.Sizer(true);
     private final Map<StreamKey, Pending> streams = new HashMap<>();
-    private int emitted;
+    private String error;
 
     /**
      * Heap an event takes until it is indexed beyond its text: the document (about 140 bytes measured on
@@ -69,22 +70,38 @@ final class EventAssembler {
      */
     static final int PER_EVENT = 250;
 
+    /**
+     * Every line of an unstructured record becomes an event carrying the record's fields: the most those
+     * copies may come to for one record, as much as a whole body may inflate to. A forwarder's records
+     * carry a few short fields (inputs.conf {@code _meta}), if any.
+     */
+    static final long MAX_REPEATED_FIELD_BYTES = S2SDecoder.MAX_INFLATED;
+
     EventAssembler(String continuationPattern, int maxEventBytes) {
         this(continuationPattern, maxEventBytes, bytes -> true);
     }
 
-    /** {@code room} is asked for {@link #PER_EVENT} per event made; when it says no, {@link S2SDecoder.NoRoom} is thrown. */
+    /**
+     * {@code room} is asked for {@link #PER_EVENT} per event made, plus what its document holds beyond its
+     * text ({@link S2SIndexer.Sizer}); when it says no, {@link S2SDecoder.NoRoom} is thrown.
+     */
     EventAssembler(String continuationPattern, int maxEventBytes, LongPredicate room) {
         this.continuation = continuationPattern == null || continuationPattern.isEmpty() ? null : Pattern.compile(continuationPattern);
         this.maxEventBytes = maxEventBytes;
-        this.room = room;
+        this.charge = new S2SDecoder.Charge(room);
     }
 
     private void add(List<Doc> out, Doc doc) {
         out.add(doc);
-        if (++emitted % 256 == 0 && room.test(256L * PER_EVENT) == false) {
-            throw new S2SDecoder.NoRoom();
-        }
+        charge.add(PER_EVENT + sizer.beyondText(doc));
+    }
+
+    /**
+     * Set once a record can't be made into events ({@link #MAX_REPEATED_FIELD_BYTES}): that record and
+     * those after it are left out, and the body is to be kept as an undecodable one.
+     */
+    String error() {
+        return error;
     }
 
     List<Doc> accept(String remote, List<S2SDecoder.Event> records, long now) {
@@ -99,6 +116,9 @@ final class EventAssembler {
     ) {
         List<Doc> out = new ArrayList<>();
         for (S2SDecoder.Event rec : records) {
+            if (error != null) {
+                break;
+            }
             if (rec.structured()) {
                 if (rec.raw().length > 0) {
                     add(out, doc(rec, remote, new String(rec.raw(), StandardCharsets.UTF_8), now, request, 0, 1));
@@ -113,6 +133,11 @@ final class EventAssembler {
                     streams.remove(key);
                 }
                 continue;
+            }
+            long fieldBytes = S2SIndexer.fieldsBytes(rec.fields());
+            if (fieldBytes > 0 && fieldBytes * maxEvents(rec.raw()) > MAX_REPEATED_FIELD_BYTES) {
+                error = "record of up to " + maxEvents(rec.raw()) + " events with " + fieldBytes + " bytes of fields each";
+                break;
             }
             if (p == null) {
                 p = new Pending();
@@ -130,7 +155,19 @@ final class EventAssembler {
         List<Doc> out = new ArrayList<>();
         streams.forEach((key, p) -> emit(p, key.remote(), out, now));
         streams.clear();
+        charge.flush();
         return out;
+    }
+
+    /** No more events than this come of a record: one per line, and one more per {@code maxEventBytes} of a longer line. */
+    private long maxEvents(byte[] raw) {
+        long lines = 1;
+        for (byte b : raw) {
+            if (b == '\n') {
+                lines++;
+            }
+        }
+        return lines + raw.length / Math.max(1, maxEventBytes);
     }
 
     /** The UF cuts records at line boundaries and strips the final newline: every record ends a line. */

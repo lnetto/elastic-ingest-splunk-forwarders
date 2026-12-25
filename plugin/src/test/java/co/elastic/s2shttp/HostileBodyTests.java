@@ -2,6 +2,12 @@ package co.elastic.s2shttp;
 
 import org.junit.jupiter.api.Test;
 
+import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.settings.Settings;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -62,5 +68,80 @@ class HostileBodyTests {
         S2SDecoder.decodeInflated(headers, bytes -> asked.addAndGet(bytes) > 0);
         assertTrue(asked.get() >= 50_000L * S2SDecoder.PER_HEADER, "asked for " + asked.get());
         assertThrows(S2SDecoder.NoRoom.class, () -> S2SDecoder.decodeInflated(headers, bytes -> false));
+    }
+
+    private static EventAssembler.Doc doc(Map<String, Object> fields, S2SDecoder.Event rec) {
+        return new EventAssembler.Doc("h", "s", "st", "main", null, 0L, null, "x", fields, "r", rec, null, 0, 1, null, null);
+    }
+
+    /** A slice is measured by what its documents hold, not only their text: every line of a record carries the record's fields. */
+    @Test
+    void slicesCountFieldsNotOnlyText() {
+        Map<String, Object> fields = Map.of("k", "v".repeat(1024 * 1024));
+        List<EventAssembler.Doc> docs = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            docs.add(doc(fields, null));
+        }
+        assertEquals(8, S2SIndexer.sliceEnd(docs, 0), "8 MB of fields");
+        assertEquals(100, S2SIndexer.sliceEnd(docs, 99), "at least one doc");
+        // the record's metadata is only in the document with splunk_forwarders.metadata: full
+        S2SDecoder.Event rec = new S2SDecoder.Event("h", "s", "st", null, "main", 0x23b, 7, 0, 0, 0, Map.of(),
+            Map.of("_big", "v".repeat(1024 * 1024)), new byte[0], -1, List.of(), null, List.of());
+        docs.clear();
+        for (int i = 0; i < 100; i++) {
+            docs.add(doc(Map.of(), rec));
+        }
+        assertEquals(8, S2SIndexer.sliceEnd(docs, 0, true));
+        assertEquals(100, S2SIndexer.sliceEnd(docs, 0, false));
+    }
+
+    /** One record with a 100 KB field and 200 short lines is 20 MB of documents: no bulk request holds them all. */
+    @Test
+    void aBulkRequestStaysAboutSliceBytesWhateverTheFields() {
+        byte[] body = new S2SBodies().meta(0).fieldEvent("k", "v".repeat(100_000), "a\n".repeat(200)).body();
+        S2SService svc = new S2SService(Settings.EMPTY, null, null);
+        List<EventAssembler.Doc> docs = svc.decode(body, "r", null, Map.of());
+        assertEquals(200, docs.size());
+        S2SIndexer ix = new S2SIndexer(null, null, Settings.builder().put("xpack.security.enabled", false).build());
+        int to = S2SIndexer.sliceEnd(docs, 0, false);
+        long bytes = ix.toBulk(docs.subList(0, to), S2SIndexer.docIds(docs).subList(0, to), 0).estimatedSizeInBytes();
+        assertTrue(bytes <= S2SIndexer.SLICE_BYTES + 1024 * 1024, to + " documents, " + bytes + " bytes");
+    }
+
+    /** What every line repeats is reserved as the events are made, and a request it can't cover is answered busy. */
+    @Test
+    void repeatedFieldsAreReserved() throws Exception {
+        byte[] inflated = new S2SBodies().meta(0).fieldEvent("k", "v".repeat(100_000), "a\n".repeat(200)).inflated();
+        List<S2SDecoder.Event> records = S2SDecoder.decodeInflated(inflated, bytes -> true).events();
+        AtomicLong asked = new AtomicLong();
+        EventAssembler asm = new EventAssembler(S2SService.CONTINUATION, S2SService.MAX_EVENT_BYTES, bytes -> asked.addAndGet(bytes) > 0);
+        List<EventAssembler.Doc> docs = new ArrayList<>(asm.accept("r", records, 0));
+        docs.addAll(asm.flushAll(0));
+        assertEquals(200, docs.size());
+        assertTrue(asked.get() >= 200 * 100_000L, "asked for " + asked.get());
+
+        MemoryGuard g = new MemoryGuard(null, 4L * 1024 * 1024);
+        byte[] body = new S2SBodies().meta(0).fieldEvent("k", "v".repeat(100_000), "a\n".repeat(200)).body();
+        try (MemoryGuard.Reservation other = g.reserve(); MemoryGuard.Reservation r = g.reserve()) {
+            assertTrue(other.resize(1)); // another request in flight: the budget applies
+            assertEquals(null, new S2SService(Settings.EMPTY, null, null).decode(new BytesArray(body), "r", null, Map.of(), r), "busy");
+        }
+    }
+
+    /** A record whose fields times its lines come to more than a whole body may inflate to is an undecodable body, not 100 MB of documents. */
+    @Test
+    void fieldsRepeatedBeyondTheCapAreABadBody() {
+        S2SService svc = new S2SService(Settings.EMPTY, null, null);
+        byte[] body = new S2SBodies().meta(0).events(1, "kept").fieldEvent("k", "v".repeat(1024 * 1024), "a\n".repeat(100)).events(1, "after").body();
+        List<EventAssembler.Doc> docs = svc.decode(body, "r", null, Map.of());
+        assertEquals(2, docs.size(), "the event before it, and the error document");
+        assertEquals("kept", docs.get(0).message());
+        assertTrue(docs.get(1).error() != null && docs.get(1).error().contains("fields"), String.valueOf(docs.get(1).error()));
+        assertTrue(docs.get(1).bodyBase64() != null, "the body is kept");
+        // what a forwarder sends: a few indexed fields on every line of a record
+        byte[] real = new S2SBodies().meta(0).fieldEvent("env", "v".repeat(1_000), "a\n".repeat(5_000)).body();
+        List<EventAssembler.Doc> ok = svc.decode(real, "r", null, Map.of());
+        assertEquals(5_000, ok.size());
+        assertTrue(ok.stream().allMatch(d -> d.error() == null));
     }
 }

@@ -72,7 +72,8 @@ final class S2SService {
      * Decode a body and assemble its events, all of them: nothing is held back for a later request, so
      * every event is indexed before the forwarder is answered (it deletes what it was told succeeded).
      * A multi-line event the forwarder split across two requests therefore becomes two events.
-     * A body that fails to decode is salvaged: the events before the problem are kept and the body
+     * A body that fails to decode, or holds a record that can't be made into events
+     * ({@link EventAssembler#error}), is salvaged: the events before the problem are kept and the body
      * itself becomes an error document, so the forwarder can be answered 200 instead of resending it
      * forever.
      */
@@ -83,8 +84,8 @@ final class S2SService {
     /**
      * As above, reading the body in place. With a reservation, its size follows the inflated body
      * ({@link MemoryGuard#PER_INFLATED_BYTE}) and grows with every record and event made from it
-     * ({@link S2SDecoder#PER_RECORD}, {@link EventAssembler#PER_EVENT}): a body of tiny events takes far
-     * more heap than its size. Null means no room for it: answer busy.
+     * ({@link S2SDecoder#PER_RECORD}, {@link EventAssembler#PER_EVENT}) and with their fields: a body of
+     * tiny events takes far more heap than its size. Null means no room for it: answer busy.
      */
     List<EventAssembler.Doc> decode(BytesReference body, String remote, String remoteAddress, Map<String, String> headers, MemoryGuard.Reservation memory) {
         long now = System.currentTimeMillis();
@@ -111,6 +112,10 @@ final class S2SService {
             docs.addAll(assembler.flushAll(now));
         } catch (S2SDecoder.NoRoom e) {
             return null;
+        }
+        if (error == null && assembler.error() != null) {
+            error = assembler.error();
+            logger.warn("splunk_forwarders: undecodable payload from {} ({} bytes, {} events recovered): {}", remote, body.length(), docs.size(), error);
         }
         if (error != null) {
             String b64 = body.length() <= MAX_ERROR_BODY_BYTES ? Base64.getEncoder().encodeToString(BytesReference.toBytes(body)) : null;

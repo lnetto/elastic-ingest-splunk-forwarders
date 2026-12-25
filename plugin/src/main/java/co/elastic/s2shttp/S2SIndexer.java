@@ -140,7 +140,7 @@ final class S2SIndexer {
                 listener.onResponse(sofar); // an empty request
                 return;
             }
-            int to = sliceEnd(docs, from);
+            int to = sliceEnd(docs, from, fullMetadata);
             bulk(toBulk(docs.subList(from, to), ids.subList(from, to), from), ActionListener.wrap(r -> {
                 Result s = summarize(r);
                 Result total = new Result(sofar.indexed() + s.indexed(), sofar.failed() + s.failed(), s.retryable());
@@ -158,14 +158,91 @@ final class S2SIndexer {
 
     /** End (exclusive) of the slice starting at {@code from}: at least one doc. */
     static int sliceEnd(List<EventAssembler.Doc> docs, int from) {
+        return sliceEnd(docs, from, true);
+    }
+
+    /**
+     * As above. A document is measured by its text and by what else {@link #toSource} puts in it
+     * ({@link Sizer}): every line of a record carries the record's fields, whatever their size.
+     */
+    static int sliceEnd(List<EventAssembler.Doc> docs, int from, boolean full) {
         int to = from;
         long bytes = 0;
+        Sizer sizer = new Sizer(full);
         while (to < docs.size() && to - from < SLICE_DOCS && (to == from || bytes < SLICE_BYTES)) {
-            String m = docs.get(to).message();
-            bytes += m == null ? 0 : m.length();
+            EventAssembler.Doc d = docs.get(to);
+            bytes += length(d.message()) + sizer.beyondText(d);
             to++;
         }
         return to;
+    }
+
+    /**
+     * About how large a document is beyond its text: its host, source and the like, its fields, and with
+     * {@code full} its record's metadata and CSV header. The events of one record share all of these, and
+     * the records of one file their header, so the last of each is remembered rather than measured again.
+     */
+    static final class Sizer {
+        private final boolean full;
+        private S2SDecoder.Event lastRecord;
+        private long lastRecordBytes;
+        private List<String> lastHeader;
+        private long lastHeaderBytes;
+
+        Sizer(boolean full) {
+            this.full = full;
+        }
+
+        long beyondText(EventAssembler.Doc d) {
+            S2SDecoder.Event rec = d.record();
+            if (rec == null || rec != lastRecord) {
+                lastRecord = rec;
+                lastRecordBytes = 2L * length(d.host()) + 2L * length(d.source()) + length(d.sourcetype()) + length(d.index())
+                    + length(d.channel()) + fieldsBytes(d.fields());
+                if (full && rec != null) {
+                    lastRecordBytes += fieldsBytes(rec.meta()) + headerBytes(rec.csvHeader());
+                }
+            }
+            return lastRecordBytes + length(d.bodyBase64());
+        }
+
+        private long headerBytes(List<String> header) {
+            if (header != lastHeader) {
+                lastHeader = header;
+                lastHeaderBytes = 0;
+                for (String h : header) {
+                    lastHeaderBytes += h.length();
+                }
+            }
+            return lastHeaderBytes;
+        }
+    }
+
+    /** About the size of these fields in a document: their keys and values. */
+    static long fieldsBytes(Map<String, ?> fields) {
+        long bytes = 0;
+        for (Map.Entry<String, ?> e : fields.entrySet()) {
+            bytes += e.getKey().length() + valueBytes(e.getValue());
+        }
+        return bytes;
+    }
+
+    private static long valueBytes(Object v) {
+        if (v instanceof String s) {
+            return s.length();
+        }
+        if (v instanceof List<?> l) {
+            long bytes = 0;
+            for (Object o : l) {
+                bytes += valueBytes(o);
+            }
+            return bytes;
+        }
+        return 8;
+    }
+
+    private static int length(String s) {
+        return s == null ? 0 : s.length();
     }
 
     private void bulk(BulkRequest request, ActionListener<BulkResponse> listener) {

@@ -170,4 +170,19 @@ class HostileBodyTests {
         }
         assertEquals(0, g.reserved());
     }
+
+    /** Sender text in an error message (logged, and indexed) is cut short and can't start a line of its own in the log. */
+    @Test
+    void senderTextInErrorsIsShortAndOnOneLine() {
+        byte[] inflated = new S2SBodies().meta(0).metricEvent("cpu\r\n[2026-01-01T00:00:00,000][INFO ] forged\u2028" + "x".repeat(10_000)).inflated();
+        S2SDecoder.S2SFormatException e = assertThrows(S2SDecoder.S2SFormatException.class,
+            () -> S2SDecoder.decodeInflated(inflated, bytes -> true));
+        assertTrue(e.getMessage().startsWith("metric cpu??[2026-01-01T00:00:00,000][INFO ] forged?xxx"), e.getMessage());
+        assertTrue(e.getMessage().length() <= S2SDecoder.MAX_MESSAGE + 3, e.getMessage().length() + " characters");
+        assertTrue(e.getMessage().chars().noneMatch(Character::isISOControl));
+        // a cut never leaves half a character behind: it would fail the error document
+        String cut = S2SDecoder.printable("y".repeat(S2SDecoder.MAX_MESSAGE - 1) + "\uD83D\uDE80");
+        assertEquals("y".repeat(S2SDecoder.MAX_MESSAGE - 1) + "...", cut);
+        assertEquals("unknown opcode 0x99 at 12", S2SDecoder.printable("unknown opcode 0x99 at 12"));
+    }
 }

@@ -42,6 +42,8 @@ final class S2SIndexer {
     private volatile String authorization;
     private final boolean securityEnabled;
     private volatile long lastKeyWarning;
+    private final S2SService.Throttle bulkWarning = new S2SService.Throttle();
+    private final S2SService.Throttle failedDocsWarning = new S2SService.Throttle();
 
     S2SIndexer(Client client, ThreadContext threadContext, Settings settings) {
         this.client = client;
@@ -150,7 +152,9 @@ final class S2SIndexer {
                     indexFrom(docs, ids, to, total, listener);
                 }
             }, e -> {
-                logger.warn("splunk_forwarders bulk of {} docs failed; forwarder will retry", to - from, e);
+                if (bulkWarning.ready(System.currentTimeMillis())) {
+                    logger.warn("splunk_forwarders bulk of {} docs failed; forwarder will retry (logged once a minute)", to - from, e);
+                }
                 listener.onResponse(new Result(sofar.indexed(), docs.size() - sofar.indexed(), true));
             }));
         }, listener::onFailure));
@@ -272,8 +276,9 @@ final class S2SIndexer {
                 }
             }
         }
-        if (first != null) {
-            logger.warn("splunk_forwarders: {}/{} docs failed, first: [{}] {}", failed, resp.getItems().length, first.getIndex(), first.getMessage());
+        if (first != null && failedDocsWarning.ready(System.currentTimeMillis())) {
+            logger.warn("splunk_forwarders: {}/{} docs failed, first: [{}] {}; logged once a minute", failed, resp.getItems().length, first.getIndex(),
+                S2SDecoder.printable(first.getMessage()));
         }
         return new Result(resp.getItems().length - failed, failed, retryable);
     }

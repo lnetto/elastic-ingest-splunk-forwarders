@@ -42,6 +42,7 @@ public class S2SHttpPlugin extends Plugin implements ActionPlugin, ReloadablePlu
         cs.addSettingsUpdateConsumer(S2SHttpSettings.TARGET, indexer::setTarget);
         cs.addSettingsUpdateConsumer(S2SHttpSettings.METADATA, indexer::setMetadata);
         cs.addSettingsUpdateConsumer(S2SHttpSettings.TOKEN_SHA256, svc.tokens::set);
+        cs.addSettingsUpdateConsumer(S2SHttpSettings.TRUSTED_PROXIES, svc.proxies::set);
         this.indexer.set(indexer);
         service.set(svc);
         S2STemplateRegistry registry = new S2STemplateRegistry(settings, services.clusterService(), services.threadPool(),

@@ -67,8 +67,9 @@ The key can write the plugin's own streams and nothing else. A target, or a `rer
 `logs-splunk.s2s-*` and `metrics-splunk.s2s-*` needs its name added to the key's `names`.
 
 Create a token. Elasticsearch stores only its SHA-256; the name becomes `splunk.token_name`. The token must be
-random, 128 bits or more as here, never a word or a name: the fingerprint is readable in the cluster settings, and a
-token that can be guessed can be found from it.
+random, 128 bits or more as here, never a word or a name: a token that can be guessed can be found from its
+fingerprint by whoever gets hold of that. The settings APIs don't show the fingerprints (see [Security](#security)),
+so keep the list yourself: each `PUT` replaces all of it.
 
 ```bash
 TOKEN=$(python3 -c "import uuid, secrets; print(uuid.UUID(bytes=secrets.token_bytes(16)))"); printf %s "$TOKEN" | sha256sum
@@ -147,11 +148,67 @@ Shape them before the `reroute`, with the same `if`: the processors after it don
 built-in `metrics` template has no pipeline of its own. A universal forwarder sends statsd or collectd lines as
 raw text, not metric events; parse those in the same pipeline and reroute them too.
 
+## Security
+
+**What a token may write.** An entry of `splunk_forwarders.token_sha256` can end in a scope, the destinations its
+token may write to: `[<name>=]<sha256>[:<pattern>[|<pattern>...]]`, each pattern an index or data stream name with
+`*` for any run of characters. An entry without one is as before: any destination.
+
+```
+PUT _cluster/settings
+{"persistent":{
+  "splunk_forwarders.target":"logs-splunk.s2s-{index}",
+  "splunk_forwarders.token_sha256":["web=<sha256>:logs-splunk.s2s-web*|logs-splunk.s2s-nginx","ops=<sha256>"]}}
+```
+
+The destination is the one the plugin works out for each event: `splunk_forwarders.target` with its placeholders
+filled in, so the Splunk index or sourcetype in lowercase, anything but letters, digits, `_` and `.` as `_`, and
+`x` before a leading `_` or `.` (index `_internal` is `logs-splunk.s2s-x_internal` above). A scope therefore tells
+events apart only where the target has a placeholder; with one fixed target a token can write all of its events or
+none. A `reroute` in your pipeline comes later, with the API key's privileges, and no scope applies to it: to keep
+a token out of `metrics-splunk.s2s-*`, give the `reroute` an `if` of its own.
+
+An event outside its token's scope is dropped, and the request is still answered 200 for the events that were
+indexed. That is what already happens to an event Elasticsearch rejects, and for the same reason: a forwarder
+that is refused sends the same batch again, forever, and nothing it reads afterwards, in scope or not, would
+arrive. Refusing would turn one stray input on a forwarder into that forwarder going silent. Dropped events are
+not in the failure store; the Elasticsearch log has a warning, once a minute at most, with how many were dropped,
+the token's name, the sender's address and a destination that was refused. A body that doesn't decode is kept
+as a document only if its destination is in scope; it has no index or sourcetype, so its placeholders are `unknown`.
+
+**Fingerprints stay out of the settings APIs.** `GET _cluster/settings`, `GET _nodes/settings` and the cluster state
+leave `splunk_forwarders.token_sha256` out, and Elasticsearch logs a change to it without the value. It is still a
+cluster setting, changed with `PUT _cluster/settings` at any time; what was set can't be read back, though the
+answer to a `PUT` repeats what that request set. An entry that is refused is named by its position, never quoted.
+
+**Where a request came from.** `X-Forwarded-For` is written by whoever sends the request, so it is ignored unless
+the connection comes from a proxy listed in `splunk_forwarders.trusted_proxies` (IP addresses and CIDR blocks).
+Then the sender is the last entry that is not itself one of those proxies: the one the outermost trusted proxy
+added; entries before it come from the client. This is the address in warnings and, with
+`splunk_forwarders.metadata: full`, in `network.forwarded_ip`; `splunk.request.x_forwarded_for` is recorded only
+from a trusted proxy. Without trusted proxies both say who connected, which behind a proxy or load balancer is
+the proxy.
+
+```
+PUT _cluster/settings
+{"persistent":{"splunk_forwarders.trusted_proxies":["10.0.0.0/8","2001:db8::/32"]}}
+```
+
+### Upgrading from 0.9.4
+
+* `X-Forwarded-For` is now ignored unless `splunk_forwarders.trusted_proxies` is set. Until it is, behind a proxy
+  (Elastic Cloud included) `network.forwarded_ip` and the address in warnings are the proxy's, and
+  `splunk.request.x_forwarded_for` is absent. Both fields exist only with `splunk_forwarders.metadata: full`; the
+  header as sent is still in `splunk.request.headers`. Nothing else about receiving events changes.
+* `splunk_forwarders.token_sha256` is no longer shown by `GET _cluster/settings` or `GET _nodes/settings`. The
+  tokens set before the upgrade keep working, and entries without a scope mean what they did.
+
 ## Settings
 
 | setting | default | |
 |---|---|---|
-| `splunk_forwarders.token_sha256` | — | allowed tokens, `name=<sha256>`; each `PUT` replaces the list |
+| `splunk_forwarders.token_sha256` | — | allowed tokens, `name=<sha256>`, optionally `name=<sha256>:<pattern>\|<pattern>` to limit where one writes; each `PUT` replaces the list; not shown by the settings APIs |
+| `splunk_forwarders.trusted_proxies` | — | IP addresses and CIDR blocks of the proxies whose `X-Forwarded-For` is believed; empty: the header is ignored |
 | `splunk_forwarders.target` | `logs-splunk.s2s-default` | data stream; `{sourcetype}` / `{index}` placeholders |
 | `splunk_forwarders.metadata` | `minimal` | `full`: also record the S2S stream state and request details |
 | `splunk_forwarders.templates.enabled` | `true` | `false`: manage the `logs-splunk.s2s-*` index template yourself |
@@ -167,7 +224,8 @@ runs, not `logs-splunk.s2s@custom`.
 
 With a placeholder, whoever holds a token picks the stream: the forwarder sets the sourcetype and the index, and
 every new value creates a data stream. Use one only where the key is scoped as narrowly as the target, as
-`logs-splunk.s2s-*` above is for `logs-splunk.s2s-{sourcetype}`.
+`logs-splunk.s2s-*` above is for `logs-splunk.s2s-{sourcetype}`, and give each token a scope of its own
+([Security](#security)) where not every forwarder should reach every stream.
 
 ```
 # the key must be able to write it: add "logs-myapp-default" to its names
@@ -179,7 +237,7 @@ PUT _cluster/settings
 {"persistent":{"splunk_forwarders.target":null}}
 ```
 
-`GET _cluster/settings?include_defaults&filter_path=*.splunk_forwarders*` shows them.
+`GET _cluster/settings?include_defaults&filter_path=*.splunk_forwarders*` shows them, all but the tokens.
 
 ## Build
 

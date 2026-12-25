@@ -11,7 +11,8 @@
 #   uf2  universal forwarder -> [tcpout] hf:9997 -> hf -> [httpout] -> es
 #   uf3  universal forwarder -> [httpout] hf:8088 (HEC) -> hf -> [httpout] -> es
 # and checks every event arrives once, with the fields the README promises. The forwarders start
-# once per run; each version's es container takes over the service name they send to.
+# once per run; each version's es container takes over the service name they send to. Last, one
+# request body is sent by hand to check what no forwarder shows: a token's scope, X-Forwarded-For.
 # Needs Docker, jq, python3 and gh.
 ZIP_PREFIX=ingest-splunk-forwarders
 export SPLUNK_VERSION=${SPLUNK_VERSION:-10.6.2.5}
@@ -145,6 +146,10 @@ s2s() {  # s2s <path> [curl args]: a request to the plugin, as a forwarder (anon
   curl -s "$ES_URL$p" "$@"
 }
 
+by_token() {  # by_token <token name>: the _source of the documents that token sent, as a JSON array
+  es POST "/$DS/_search" "$(jq -nc --arg t "$1" '{size: 10, query: {term: {"splunk.token_name": $t}}}')" | jq -c '[.hits.hits[]?._source]'
+}
+
 # check_path <name> <host> <source> <expected jsonl> <agent.type> <sourcetype> <time rule: parsed|read>
 check_path() {
   local name=$1 host=$2 src=$3 exp=$4 atype=$5 st=$6 rule=$7 d n
@@ -205,7 +210,7 @@ test_version() {
   # looks up in the native role store first; until .security-7 is searchable that fails with a 500.
   local key="" i
   for i in $(seq 1 30); do
-    r=$(es POST /_security/api_key '{"name":"splunk-forwarders","role_descriptors":{"writer":{"indices":[{"names":["logs-*-*","metrics-*-*"],"privileges":["create_doc","auto_configure"]}]}}}')
+    r=$(es POST /_security/api_key '{"name":"splunk-forwarders","role_descriptors":{"writer":{"indices":[{"names":["logs-splunk.s2s-*","metrics-splunk.s2s-*"],"privileges":["create_doc","auto_configure"]}]}}}')
     key=$(jq -r '.encoded // empty' <<<"$r")
     [ -n "$key" ] && break
     sleep 2
@@ -298,6 +303,60 @@ test_version() {
   check "metric event: event.kind, a number in splunk.fields" "metric true" \
     "$(jq -r '.hits.hits[0]._source | "\(.event.kind) \([(.splunk.fields // {}) | to_entries[] | .value | numbers] | length > 0)"' <<<"$r")"
   check "no metric events left in $DS" "0" "$(es POST "/$DS/_count" '{"query":{"term":{"event.kind":"metric"}}}' | jq -r '.count')"
+
+  # README "Security". One request body a universal forwarder sent (its telemetry event, Splunk index
+  # _introspection; the unit tests' sample) goes in by hand, each time with a token of its own: the
+  # token is part of the document id, so each makes a new document, found by its splunk.token_name.
+  local body="$REPO_DIR/plugin/src/test/resources/bodies/uf-10.6.2.5-telemetry-no-time.bin" t n sha_in sha_out sha_xff
+  local t_in t_out t_xff
+  for n in in out xff; do
+    t=$(python3 -c "import uuid; print(uuid.uuid4())")
+    printf -v "t_$n" %s "$t"
+    printf -v "sha_$n" %s "$(printf %s "$t" | sha256sum | cut -d' ' -f1)"
+  done
+  send_body() {  # send_body <token> [curl args]
+    local tok=$1; shift
+    s2s /services/collector/s2s -X POST -H "Authorization: Splunk $tok" -H 'Content-Type: application/octet-stream' --data-binary "@$body" "$@"
+  }
+  # full metadata, so that the documents say where the plugin thinks they came from
+  r=$(es PUT /_cluster/settings "$(jq -nc --arg e "e2e=$TOKEN_SHA" --arg i "e2e-in=$sha_in:logs-other-*|logs-splunk.s2s-*" \
+    --arg o "e2e-out=$sha_out:logs-other-*|metrics-splunk.s2s-*" --arg x "e2e-xff=$sha_xff" \
+    '{persistent: {"splunk_forwarders.metadata": "full", "splunk_forwarders.token_sha256": [$e, $i, $o, $x]}}')")
+  check "scoped token_sha256 entries" "true" "$(jq -r '.acknowledged // .' <<<"$r")"
+  # README: the fingerprints are not shown, in the cluster's settings or the node's (compose.yml sets one there)
+  check "token_sha256 is not shown by the settings APIs" "" \
+    "$({ es GET '/_cluster/settings?include_defaults=true&flat_settings=true'; es GET '/_nodes/settings?flat_settings=true'; } | grep -oE "token_sha256|$TOKEN_SHA|$sha_in" | sort -u | tr '\n' ' ')"
+  check "the other settings are shown" "full" "$(es GET '/_cluster/settings?flat_settings=true' | jq -r '.persistent["splunk_forwarders.metadata"]')"
+  r=$(es PUT /_cluster/settings "{\"persistent\":{\"splunk_forwarders.token_sha256\":[\"e2e=$TOKEN_SHA:Not A Scope\"]}}")
+  check "a bad scope is refused, the entry named by its position" "~scope of entry 1" "$(err <<<"$r")"
+  check "and not sent back" "0" "$(grep -c 'Not A Scope' <<<"$r" || true)"
+  # a token whose scope the destination is outside of: answered 200 (a refusal would be resent forever), nothing indexed
+  check "out-of-scope token: answered success" '{"text":"Success","code":0} 200' "$(send_body "$t_out" -w ' %{http_code}')"
+  # X-Forwarded-For from anyone is ignored: no trusted_proxies yet
+  check "X-Forwarded-For, no trusted proxies: answered success" '{"text":"Success","code":0}' "$(send_body "$t_xff" -H 'X-Forwarded-For: 203.0.113.9')"
+  # and believed from a trusted proxy: the address this test's requests arrive from, as the document just
+  # indexed has it. This token's scope has the destination in it.
+  es POST "/$DS/_refresh" >/dev/null
+  local peer
+  peer=$(by_token e2e-xff | jq -r '.[0].splunk.request.remote_address // empty')
+  r=$(es PUT /_cluster/settings "$(jq -nc --arg p "$peer" '{persistent: {"splunk_forwarders.trusted_proxies": [$p, "192.0.2.0/24"]}}')")
+  check "trusted_proxies setting" "true" "$(jq -r '.acknowledged // .' <<<"$r")"
+  check "in-scope token, X-Forwarded-For from a trusted proxy: answered success" '{"text":"Success","code":0}' \
+    "$(send_body "$t_in" -H 'X-Forwarded-For: 198.51.100.1, 203.0.113.9, 192.0.2.7')"
+  r=$(es PUT /_cluster/settings '{"persistent":{"splunk_forwarders.trusted_proxies":["not-an-address"]}}')
+  check "a trusted_proxies entry that is no address or block is refused" "400" "$(jq -r '.status // .' <<<"$r")"
+  r=$(es PUT /_cluster/settings "{\"persistent\":{\"splunk_forwarders.metadata\":null,\"splunk_forwarders.trusted_proxies\":null,\"splunk_forwarders.token_sha256\":[\"e2e=$TOKEN_SHA\"]}}")
+  check "settings back as they were" "true" "$(jq -r '.acknowledged // .' <<<"$r")"
+  es POST "/$DS/_refresh" >/dev/null
+  check "in-scope token: its event is indexed" "1 _introspection" "$(by_token e2e-in | jq -r '"\(length) \([.[].splunk.index] | unique | join(","))"')"
+  check "out-of-scope token: nothing indexed" "0" "$(by_token e2e-out | jq length)"
+  check "out-of-scope events are warned about in the Elasticsearch log" ">=1" \
+    "$(compose logs es 2>&1 | grep -c 'outside the scope of their token.*token \[e2e-out\]' || true)"
+  # the address is the connection's (not the header's), and the request records no chain
+  check "X-Forwarded-For ignored by default: forwarded_ip is the peer, no x_forwarded_for" "1 true null" \
+    "$(by_token e2e-xff | jq -r '"\(length) \(.[0].network.forwarded_ip != null and .[0].network.forwarded_ip == .[0].splunk.request.remote_address) \(.[0].splunk.request.x_forwarded_for)"')"
+  check "X-Forwarded-For from a trusted proxy: forwarded_ip is the last entry that is no proxy" "203.0.113.9 198.51.100.1, 203.0.113.9, 192.0.2.7" \
+    "$(by_token e2e-in | jq -r '"\(.[0].network.forwarded_ip) \(.[0].splunk.request.x_forwarded_for)"')"
 
   # nothing rejected, nothing failed in the plugin
   check "failure store empty" "0" "$(es GET "/$DS::failures/_count" | jq -r '.count // (.error.type // .)')"

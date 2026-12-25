@@ -19,7 +19,7 @@ record RequestInfo(
     long receivedMillis,
     String node,
     String remoteAddress, // direct TCP peer (on Elastic Cloud: the proxy)
-    String xForwardedFor, // full chain as received, or null
+    String xForwardedFor, // full chain as received from a trusted proxy, or null
     Map<String, String> headers, // lower-cased names, credential headers removed
     String tokenSha256, // fingerprint of the HEC token, or null
     int bytes, // compressed body
@@ -29,7 +29,11 @@ record RequestInfo(
     String tokenName // name given to the token in splunk_forwarders.token_sha256, or null
 ) {
 
-    /** {@code tokenNames}: the name for a token fingerprint ({@link TokenRegistry#nameForHash}). */
+    /**
+     * {@code tokenNames}: the name for a token fingerprint ({@link TokenRegistry#nameForHash}).
+     * {@code trustedPeer}: whether the peer is one of splunk_forwarders.trusted_proxies; from anyone else
+     * X-Forwarded-For is only one more header the sender wrote, kept with the others and nowhere else.
+     */
     static RequestInfo of(
         String node,
         String remoteAddress,
@@ -37,7 +41,8 @@ record RequestInfo(
         int bodyBytes,
         S2SDecoder.Batch batch,
         long now,
-        UnaryOperator<String> tokenNames
+        UnaryOperator<String> tokenNames,
+        boolean trustedPeer
     ) {
         Map<String, String> headers = new TreeMap<>();
         String token = null;
@@ -58,7 +63,7 @@ record RequestInfo(
             now,
             node,
             remoteAddress,
-            headers.get("x-forwarded-for"),
+            trustedPeer ? headers.get("x-forwarded-for") : null,
             headers,
             sha,
             bodyBytes,

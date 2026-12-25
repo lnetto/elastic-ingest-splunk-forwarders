@@ -7,7 +7,6 @@ import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
-import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.rest.RestChannel;
 import org.elasticsearch.rest.RestHandler;
 import org.elasticsearch.rest.RestRequest;
@@ -59,9 +58,9 @@ final class S2SRestHandler implements RestHandler {
             return;
         }
         // The request arrives as the privilege-less anonymous user: the token is checked here.
-        S2SService.Outcome denied = svc.checkToken(request.header("Authorization"));
-        if (denied != null) {
-            send(channel, denied);
+        S2SService.Access access = svc.authorize(request.header("Authorization"));
+        if (access.denied() != null) {
+            send(channel, access.denied());
             return;
         }
         ReleasableBytesReference body = request.hasContent() ? request.content() : ReleasableBytesReference.empty();
@@ -81,8 +80,9 @@ final class S2SRestHandler implements RestHandler {
                 @Override
                 protected void doRun() {
                     List<EventAssembler.Doc> docs;
+                    String remote = remote(svc, request);
                     try {
-                        docs = decode(svc, request, body, memory);
+                        docs = decode(svc, request, remote, body, memory);
                     } finally {
                         body.decRef();
                     }
@@ -91,6 +91,8 @@ final class S2SRestHandler implements RestHandler {
                         send(channel, S2SService.BUSY);
                         return;
                     }
+                    // what the token may not send is left out; the forwarder is answered for the rest
+                    docs = svc.inScope(docs, access.token(), remote);
                     svc.indexer.indexAsync(docs, ActionListener.releaseAfter(ActionListener.wrap(
                         r -> send(channel, r.retryable() ? S2SService.BUSY : S2SService.SUCCESS),
                         this::onFailure
@@ -118,35 +120,18 @@ final class S2SRestHandler implements RestHandler {
         }
     }
 
-    private static List<EventAssembler.Doc> decode(S2SService svc, RestRequest request, BytesReference body, MemoryGuard.Reservation memory) {
+    private static List<EventAssembler.Doc> decode(S2SService svc, RestRequest request, String remote, BytesReference body, MemoryGuard.Reservation memory) {
         Map<String, String> headers = new HashMap<>();
         request.getHeaders().forEach((k, v) -> headers.put(k, String.join(", ", v)));
-        return svc.decode(body, remote(request), directPeer(request), headers, memory);
-    }
-
-    /** Client address; behind the Elastic Cloud proxy that is X-Forwarded-For. */
-    private static String remote(RestRequest request) {
-        return clientAddress(request.header("X-Forwarded-For"), directPeer(request));
+        return svc.decode(body, remote, directPeer(request), headers, memory);
     }
 
     /**
-     * The last X-Forwarded-For entry when it is an IP address (proxies may add a port, or write
-     * "unknown"), else the direct peer: it is indexed as network.forwarded_ip, an ip field. The last
-     * entry is the one the proxy in front of Elasticsearch added; earlier ones come from the client.
+     * Client address: the direct peer, or behind a proxy listed in splunk_forwarders.trusted_proxies what
+     * that proxy wrote in X-Forwarded-For ({@link TrustedProxies#clientAddress}).
      */
-    static String clientAddress(String xff, String peer) {
-        if (xff != null && xff.isBlank() == false) {
-            String first = xff.substring(xff.lastIndexOf(',') + 1).trim();
-            if (first.startsWith("[") && first.indexOf(']') > 0) {
-                first = first.substring(1, first.indexOf(']')); // [v6]:port
-            } else if (first.indexOf(':') > 0 && first.indexOf(':') == first.lastIndexOf(':')) {
-                first = first.substring(0, first.indexOf(':')); // v4:port
-            }
-            if (InetAddresses.isInetAddress(first)) {
-                return first;
-            }
-        }
-        return peer == null ? "" : peer;
+    private static String remote(S2SService svc, RestRequest request) {
+        return svc.proxies.clientAddress(request.header("X-Forwarded-For"), directPeer(request));
     }
 
     private static String directPeer(RestRequest request) {

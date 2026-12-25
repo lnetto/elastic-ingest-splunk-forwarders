@@ -73,6 +73,11 @@ final class MemoryGuard {
             return true;
         }
 
+        /** Grow this request's reservation to {@code total} bytes unless it already is that large; false = no room, nothing changed. */
+        synchronized boolean atLeast(long total) {
+            return total <= bytes || resize(total);
+        }
+
         /** Add {@code delta} bytes to this request's reservation; false = no room, nothing changed. */
         synchronized boolean grow(long delta) {
             return resize(bytes + delta);

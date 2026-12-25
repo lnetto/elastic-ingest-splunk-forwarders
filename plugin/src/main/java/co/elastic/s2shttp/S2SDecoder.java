@@ -499,6 +499,15 @@ public final class S2SDecoder {
      * An empty body inflates to nothing.
      */
     static byte[] inflate(BytesReference body) throws S2SFormatException {
+        return inflate(body, total -> true);
+    }
+
+    /**
+     * As above. {@code room} is asked, before the output grows past what it last allowed, whether the
+     * request may hold that many inflated bytes in all (doubling, so a few times per body); when it says
+     * no, {@link NoRoom} is thrown with the rest of the body not inflated.
+     */
+    static byte[] inflate(BytesReference body, LongPredicate room) throws S2SFormatException {
         if (body.length() == 0) {
             return new byte[0];
         }
@@ -509,6 +518,7 @@ public final class S2SDecoder {
         try {
             ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.min(MAX_INFLATED, Math.max(64L, body.length() * 6L)));
             byte[] buf = new byte[64 * 1024];
+            long allowed = 0; // inflated bytes room has said yes to
             BytesRefIterator chunks = body.slice(1, body.length() - 1).iterator();
             for (BytesRef chunk = chunks.next(); chunk != null && inf.finished() == false; chunk = chunks.next()) {
                 inf.setInput(chunk.bytes, chunk.offset, chunk.length);
@@ -516,6 +526,12 @@ public final class S2SDecoder {
                     int n = inf.inflate(buf);
                     if (n == 0) {
                         break; // this chunk is used up (or, at the end, the sync-flushed stream is)
+                    }
+                    if (out.size() + n > allowed) {
+                        allowed = Math.max(out.size() + n, Math.min(MAX_INFLATED, allowed * 2));
+                        if (room.test(allowed) == false) {
+                            throw new NoRoom();
+                        }
                     }
                     out.write(buf, 0, n);
                     if (out.size() > MAX_INFLATED) {

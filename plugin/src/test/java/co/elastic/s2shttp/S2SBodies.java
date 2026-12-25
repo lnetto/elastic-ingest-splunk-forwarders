@@ -35,6 +35,76 @@ final class S2SBodies {
         return this;
     }
 
+    /** Another meta record: {@code headers} empty CSV header names. */
+    S2SBodies meta(long id, int headers) {
+        out.write(0xfe);
+        varint(id);
+        varint(0);
+        varint(0);
+        varint(0);
+        varint(0);
+        varint(headers);
+        out.writeBytes(new byte[headers]);
+        return this;
+    }
+
+    /** One structured event with a raw of {@code rawLen} bytes and {@code refs} fields that each point at its first {@code refLen}. */
+    S2SBodies refEvent(int rawLen, int refs, int refLen) {
+        eventStart(0x4a, refs);
+        for (int i = 0; i < refs; i++) {
+            out.write(0x0f); // named field, a slice of raw
+            str("k");
+            varint(0);
+            varint(refLen);
+        }
+        str("x".repeat(rawLen));
+        return this;
+    }
+
+    /** One structured event with {@code parts} date parts and nothing else. */
+    S2SBodies datePartEvent(int parts) {
+        eventStart(0x4a, parts);
+        for (int i = 0; i < parts; i++) {
+            out.write(0x40);
+            varint(1);
+            varint(1);
+        }
+        str("x");
+        return this;
+    }
+
+    /** One unstructured record of this text carrying one indexed field (as inputs.conf _meta adds). */
+    S2SBodies fieldEvent(String key, String value, String raw) {
+        eventStart(0x23b, 1);
+        out.write(0x07); // named field, a string
+        str(key);
+        str(value);
+        str(raw);
+        return this;
+    }
+
+    /** One metric event whose only measurement points past its (empty) values. */
+    S2SBodies metricEvent(String name) {
+        eventStart(0x1004a, 1);
+        out.write(0x13); // named field, a metric measurement
+        str(name);
+        varint(100);
+        str("");
+        str("x");
+        return this;
+    }
+
+    private void eventStart(long flags, int fields) {
+        out.write(0xfc);
+        varint(1);
+        varint(flags);
+        varint(7);
+        varint(0);
+        varint(0);
+        varint(1_790_000_000L);
+        varint(fields);
+    }
+
     byte[] inflated() {
         return out.toByteArray();
     }

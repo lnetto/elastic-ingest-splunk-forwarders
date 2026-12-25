@@ -58,10 +58,62 @@ public final class S2SDecoder {
      */
     static final int PER_RECORD = 450;
 
+    /**
+     * Most fields one event may carry: a field takes far more heap than its bytes in the body (a date
+     * part is 3), and no forwarder sends an event with anywhere near as many.
+     */
+    static final int MAX_FIELDS = 100_000;
+
+    /** Heap a field takes beyond its bytes: its map entry, key and value objects, about 120 bytes. */
+    static final int PER_FIELD = 120;
+
+    /** Heap a meta record takes beyond its bytes, and each of its CSV header names (a name can be empty: 1 byte in the body). */
+    static final int PER_META = 200;
+    static final int PER_HEADER = 48;
+
+    /**
+     * Fields that point into an event's raw (kinds 3 and 6) may together be this many times its size,
+     * plus the floor: the fields of a real event are parts of its text, so about its size, but the
+     * references can overlap, and without a bound a small body would resolve into any amount of text.
+     */
+    static final int MAX_RESOLVED_PER_RAW = 4;
+    static final int MAX_RESOLVED_FLOOR = 64 * 1024;
+
+    /** The reservation is asked in steps of this many bytes, not for every record: asking costs more than a record does. */
+    static final int CHARGE_STEP = 64 * 1024;
+
     /** Thrown when the request's memory reservation can't grow for more records or events: answer busy. */
     static final class NoRoom extends RuntimeException {
         NoRoom() {
             super("no memory for this request", null, false, false);
+        }
+    }
+
+    /**
+     * Collects what a request is about to take and asks {@code room} for it every {@link #CHARGE_STEP}
+     * bytes, so anything large is asked for before it is allocated; {@link NoRoom} when it says no.
+     */
+    static final class Charge {
+        private final LongPredicate room;
+        private long pending;
+
+        Charge(LongPredicate room) {
+            this.room = room;
+        }
+
+        void add(long bytes) {
+            pending += bytes;
+            if (pending >= CHARGE_STEP) {
+                flush();
+            }
+        }
+
+        void flush() {
+            long bytes = pending;
+            pending = 0;
+            if (bytes > 0 && room.test(bytes) == false) {
+                throw new NoRoom();
+            }
         }
     }
 
@@ -145,7 +197,8 @@ public final class S2SDecoder {
 
     /**
      * The records of an inflated body (see {@link #inflate}). {@code room} is asked for {@link #PER_RECORD}
-     * per record as they are decoded; when it says no, {@link NoRoom} is thrown.
+     * per record as they are decoded, and for their fields, the text their field references resolve to
+     * and the meta records; when it says no, {@link NoRoom} is thrown.
      */
     static Batch decodeInflated(byte[] inflated, LongPredicate room) throws S2SFormatException {
         Reader r = new Reader(inflated);
@@ -153,7 +206,9 @@ public final class S2SDecoder {
         List<Event> events = new ArrayList<>();
         String[] tz = new String[1];
         try {
-            decodeRecords(r, metas, events, tz, room);
+            Charge charge = new Charge(room);
+            decodeRecords(r, metas, events, tz, charge);
+            charge.flush();
         } catch (NoRoom e) {
             throw e;
         } catch (S2SFormatException | RuntimeException e) {
@@ -165,7 +220,7 @@ public final class S2SDecoder {
         return new Batch(events, inflated.length);
     }
 
-    private static void decodeRecords(Reader r, Map<Long, Meta> metas, List<Event> events, String[] tz, LongPredicate room)
+    private static void decodeRecords(Reader r, Map<Long, Meta> metas, List<Event> events, String[] tz, Charge charge)
         throws S2SFormatException {
         while (r.eof() == false) {
             int op = r.u8();
@@ -181,19 +236,18 @@ public final class S2SDecoder {
                     String sourcetype = strip(r.nstr(), "sourcetype::");
                     String channel = r.nstr();
                     int n = r.count();
-                    List<String> header = new ArrayList<>(n);
+                    charge.add(PER_META + (long) n * PER_HEADER);
+                    List<String> header = new ArrayList<>(Math.min(n, 1024));
                     for (int i = 0; i < n; i++) {
                         header.add(r.str());
                     }
                     metas.put(id, new Meta(source, host, sourcetype, channel, header));
                 }
                 case OP_EVENT -> {
-                    Event e = event(r, metas, tz[0]);
+                    Event e = event(r, metas, tz[0], charge);
                     if (e.flags() != 0 || e.raw().length > 0 || e.fields().isEmpty() == false) { // skip heavy-forwarder markers
                         events.add(e);
-                        if (events.size() % 256 == 0 && room.test(256L * PER_RECORD) == false) {
-                            throw new NoRoom();
-                        }
+                        charge.add(PER_RECORD);
                     }
                 }
                 default -> throw new S2SFormatException(String.format(java.util.Locale.ROOT, "unknown opcode 0x%02x at %d", op, r.pos - 1));
@@ -201,7 +255,7 @@ public final class S2SDecoder {
         }
     }
 
-    private static Event event(Reader r, Map<Long, Meta> metas, String timezone) throws S2SFormatException {
+    private static Event event(Reader r, Map<Long, Meta> metas, String timezone, Charge charge) throws S2SFormatException {
         long metaId = r.uvarint();
         Meta m = metas.get(metaId);
         if (m == null) {
@@ -216,10 +270,15 @@ public final class S2SDecoder {
             timeSec = r.uvarint();
         }
         int nfields = r.len();
+        if (nfields > MAX_FIELDS) {
+            throw new S2SFormatException("event with " + nfields + " fields, more than " + MAX_FIELDS);
+        }
+        charge.add((long) nfields * PER_FIELD);
         Map<String, Object> fields = new LinkedHashMap<>();
         Map<String, String> meta = new HashMap<>(4);
         List<Object[]> refs = null; // key, offset, len, escaped
         List<Object[]> metrics = null; // name, offset into raw
+        long resolved = 0; // bytes the refs point at, together
         long subsecond = -1;
         List<DatePart> dateParts = List.of();
         for (int i = 0; i < nfields; i++) {
@@ -252,7 +311,9 @@ public final class S2SDecoder {
                             refs = new ArrayList<>();
                         }
                         // placeholder keeps multi-value order; resolved once raw is read
-                        Object[] ref = new Object[] { key, r.len(), r.len(), kind == 6 };
+                        int off = r.len(), len = r.len();
+                        resolved += len;
+                        Object[] ref = new Object[] { key, off, len, kind == 6 };
                         refs.add(ref);
                         add(fields, key, ref);
                     }
@@ -280,6 +341,10 @@ public final class S2SDecoder {
             resolveMetrics(fields, metrics == null ? List.of() : metrics, values);
         }
         if (refs != null) {
+            if (resolved > MAX_RESOLVED_FLOOR + (long) MAX_RESOLVED_PER_RAW * raw.length) {
+                throw new S2SFormatException("field references to " + resolved + " bytes of a raw of " + raw.length);
+            }
+            charge.add(2 * resolved); // a String of other than Latin-1 text takes two bytes per byte
             resolveRefs(fields, raw);
         }
         long timeMillis = -1;

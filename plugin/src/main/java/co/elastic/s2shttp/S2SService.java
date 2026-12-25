@@ -55,10 +55,14 @@ final class S2SService {
     }
 
     private final Throttle undecodableWarning = new Throttle();
+    private final Throttle outOfScopeWarning = new Throttle();
+    /** Events dropped as out of their token's scope since the last warning about them. */
+    private final AtomicLong outOfScope = new AtomicLong();
 
     final S2SIndexer indexer;
     final MemoryGuard memory;
     final TokenRegistry tokens = new TokenRegistry();
+    final TrustedProxies proxies = new TrustedProxies();
     private final String nodeName;
 
     S2SService(Settings settings, S2SIndexer indexer, MemoryGuard memory) {
@@ -66,14 +70,59 @@ final class S2SService {
         this.memory = memory;
         this.nodeName = Node.NODE_NAME_SETTING.get(settings);
         tokens.set(S2SHttpSettings.TOKEN_SHA256.get(settings));
+        proxies.set(S2SHttpSettings.TRUSTED_PROXIES.get(settings));
     }
 
     /** Null = accepted. An empty allow list rejects everything. */
     Outcome checkToken(String authorization) {
+        return authorize(authorization).denied();
+    }
+
+    /** The answer to a request that is refused, or the token it is accepted with. */
+    record Access(Outcome denied, TokenRegistry.Entry token) {}
+
+    /**
+     * The token check. The entry is the one to use for the whole request ({@link #inScope}): the list can
+     * change while the request is decoded.
+     */
+    Access authorize(String authorization) {
         if (authorization == null || authorization.isBlank()) {
-            return NO_TOKEN;
+            return new Access(NO_TOKEN, null);
         }
-        return tokens.match(token(authorization)) != null ? null : BAD_TOKEN;
+        TokenRegistry.Entry entry = tokens.entry(token(authorization));
+        return new Access(entry == null ? BAD_TOKEN : null, entry);
+    }
+
+    /**
+     * The events this token may send: those whose destination ({@link S2SIndexer#resolveTarget}) is in its
+     * scope. The others are dropped, as an event Elasticsearch rejects is: the forwarder is still answered
+     * 200 for the batch, because refused, it would resend the same batch forever and nothing behind it,
+     * in scope or not, would arrive. Counted, and warned about once a minute.
+     */
+    List<EventAssembler.Doc> inScope(List<EventAssembler.Doc> docs, TokenRegistry.Entry token, String remote) {
+        if (token.scope().isEmpty()) {
+            return docs;
+        }
+        List<EventAssembler.Doc> allowed = new ArrayList<>(docs.size());
+        String refused = null;
+        for (EventAssembler.Doc d : docs) {
+            String destination = indexer.resolveTarget(d);
+            if (token.allows(destination)) {
+                allowed.add(d);
+            } else if (refused == null) {
+                refused = destination;
+            }
+        }
+        if (refused != null) {
+            outOfScope.addAndGet(docs.size() - allowed.size());
+            if (outOfScopeWarning.ready(System.currentTimeMillis())) {
+                // the destination is made of the event's index and sourcetype, which the sender writes
+                logger.warn("splunk_forwarders: dropped {} events outside the scope of their token since the last such warning; the latest {} of {} "
+                    + "in a request from {} with {}, first for [{}]; logged once a minute", outOfScope.getAndSet(0), docs.size() - allowed.size(),
+                    docs.size(), remote, token.name().isEmpty() ? "an unnamed token" : "token [" + token.name() + "]", S2SDecoder.printable(refused));
+            }
+        }
+        return allowed;
     }
 
     private static LongPredicate room(MemoryGuard.Reservation memory) {
@@ -122,7 +171,8 @@ final class S2SService {
             batch = e.partialBatch();
             error = e.getMessage();
         }
-        RequestInfo request = RequestInfo.of(nodeName, remoteAddress, headers, body.length(), batch, now, tokens::nameForHash);
+        RequestInfo request = RequestInfo.of(nodeName, remoteAddress, headers, body.length(), batch, now, tokens::nameForHash,
+            proxies.contains(remoteAddress));
         EventAssembler assembler = new EventAssembler(CONTINUATION, MAX_EVENT_BYTES, room(memory));
         List<EventAssembler.Doc> docs;
         try {

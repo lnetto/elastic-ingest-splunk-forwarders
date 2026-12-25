@@ -44,13 +44,29 @@ public final class S2SHttpSettings {
     }
 
     /**
-     * Allowed tokens as SHA-256 fingerprints, optionally named: "dc1-linux=<sha256 hex>". Validated here,
-     * not by the settings update consumer: Elasticsearch quotes the whole value a consumer rejects, and a
-     * token put here by mistake would come back in the response.
+     * Allowed tokens as SHA-256 fingerprints, optionally named, "dc1-linux=<sha256 hex>", and optionally
+     * limited to some destinations, "<sha256 hex>:logs-splunk.s2s-web*|logs-splunk.s2s-db" ({@link TokenRegistry}).
+     * Validated here, not by the settings update consumer: Elasticsearch quotes the whole value a consumer
+     * rejects, and a token put here by mistake would come back in the response. Filtered: the settings APIs
+     * (GET _cluster/settings, GET _nodes/settings) leave it out, so a fingerprint can't be read back and
+     * tried against guessed tokens; Elasticsearch logs an update of it without its value.
      */
     public static final Setting<List<String>> TOKEN_SHA256 = Setting.stringListSetting(
         "splunk_forwarders.token_sha256",
         TokenRegistry::validate,
+        Property.NodeScope,
+        Property.Dynamic,
+        Property.Filtered
+    );
+
+    /**
+     * The proxies in front of Elasticsearch whose X-Forwarded-For is believed, as IP addresses and CIDR
+     * blocks ({@link TrustedProxies}). Empty, the default: the header is ignored and a request comes from
+     * whoever connected.
+     */
+    public static final Setting<List<String>> TRUSTED_PROXIES = Setting.stringListSetting(
+        "splunk_forwarders.trusted_proxies",
+        TrustedProxies::validate,
         Property.NodeScope,
         Property.Dynamic
     );
@@ -89,6 +105,6 @@ public final class S2SHttpSettings {
     );
 
     public static List<Setting<?>> all() {
-        return List.of(TARGET, METADATA, TEMPLATES_ENABLED, TOKEN_SHA256, API_KEY);
+        return List.of(TARGET, METADATA, TEMPLATES_ENABLED, TOKEN_SHA256, TRUSTED_PROXIES, API_KEY);
     }
 }

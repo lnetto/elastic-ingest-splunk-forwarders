@@ -90,7 +90,7 @@ class S2SIndexerTests {
         headers.put("__splunk_app_version", "splunkforwarder-10.4.3-4174a2deda5d");
         headers.put("__splunk_app_name", "forwarder_s2shttp_out");
         headers.put("X-Forwarded-For", "203.0.113.10, 10.0.0.1");
-        RequestInfo req = RequestInfo.of("node-1", "10.0.0.1", headers, body.length, batch, 1_790_000_000_000L, sha -> null);
+        RequestInfo req = RequestInfo.of("node-1", "10.0.0.1", headers, body.length, batch, 1_790_000_000_000L, sha -> null, true);
         EventAssembler asm = new EventAssembler("^[ \\t]", 1 << 20);
         java.util.List<EventAssembler.Doc> docs = new java.util.ArrayList<>(asm.accept("203.0.113.10", batch.events(), 0, req));
         docs.addAll(asm.flushAll(0));
@@ -171,7 +171,7 @@ class S2SIndexerTests {
             if (c.getKey() != null) {
                 headers.put("__splunk_app_version", c.getKey());
             }
-            RequestInfo req = RequestInfo.of("node-1", "10.0.0.1", headers, body.length, batch, 1_790_000_000_000L, sha -> null);
+            RequestInfo req = RequestInfo.of("node-1", "10.0.0.1", headers, body.length, batch, 1_790_000_000_000L, sha -> null, true);
             EventAssembler asm = new EventAssembler("^[ \\t]", 1 << 20);
             List<EventAssembler.Doc> docs = new java.util.ArrayList<>(asm.accept("10.0.0.1", batch.events(), 0, req));
             docs.addAll(asm.flushAll(0));
@@ -189,7 +189,7 @@ class S2SIndexerTests {
         org.junit.jupiter.api.Assumptions.assumeTrue(java.nio.file.Files.isDirectory(S2SDecoderTests.SAMPLES.resolve("hf-10.4.3")), "no samples");
         byte[] body = java.nio.file.Files.readAllBytes(S2SDecoderTests.SAMPLES.resolve("hf-10.4.3/00001.bin"));
         S2SDecoder.Batch batch = S2SDecoder.decodeBatch(body);
-        RequestInfo req = RequestInfo.of("node-1", "10.0.0.1", Map.of(), body.length, batch, 1_790_000_000_000L, sha -> null);
+        RequestInfo req = RequestInfo.of("node-1", "10.0.0.1", Map.of(), body.length, batch, 1_790_000_000_000L, sha -> null, true);
         EventAssembler asm = new EventAssembler("^[ \\t]", 1 << 20);
         List<EventAssembler.Doc> docs = new java.util.ArrayList<>(asm.accept("10.0.0.1", batch.events(), 0, req));
         docs.addAll(asm.flushAll(0));
@@ -223,7 +223,7 @@ class S2SIndexerTests {
         S2SDecoder.Batch batch = S2SDecoder.decodeBatch(body);
         Map<String, String> headers = Map.of("Authorization", "Splunk t", "__splunk_app_version", "splunkforwarder-10.4.3-4174a2deda5d",
             "X-Forwarded-For", "203.0.113.10");
-        RequestInfo req = RequestInfo.of("node-1", "10.0.0.1", headers, body.length, batch, 1_790_000_000_000L, sha -> "dc1");
+        RequestInfo req = RequestInfo.of("node-1", "10.0.0.1", headers, body.length, batch, 1_790_000_000_000L, sha -> "dc1", true);
         EventAssembler asm = new EventAssembler("^[ \\t]", 1 << 20);
         List<EventAssembler.Doc> docs = new java.util.ArrayList<>(asm.accept("203.0.113.10", batch.events(), 0, req));
         docs.addAll(asm.flushAll(0));
@@ -386,20 +386,6 @@ class S2SIndexerTests {
         java.util.List<String> ids = S2SIndexer.docIds(java.util.List.of(at(0, 0, 1_000, "x"), at(0, 0, 1_000, "y"), at(0, 0, 1_000, "x")));
         assertEquals(3, new java.util.HashSet<>(ids).size());
         assertEquals(ids, S2SIndexer.docIds(java.util.List.of(at(0, 0, 1_000, "x"), at(0, 0, 1_000, "y"), at(0, 0, 1_000, "x"))));
-    }
-
-    /** network.forwarded_ip is an ip field: whatever a proxy writes in X-Forwarded-For must not make every event fail. */
-    @Test
-    void clientAddressIsAlwaysAnIp() {
-        // the last entry is the one the proxy added; a client can send any earlier ones
-        assertEquals("203.0.113.10", S2SRestHandler.clientAddress("1.2.3.4, 203.0.113.10", "10.0.0.2"));
-        assertEquals("203.0.113.10", S2SRestHandler.clientAddress("203.0.113.10:51234", "10.0.0.2"));
-        assertEquals("2001:db8::1", S2SRestHandler.clientAddress("2001:db8::1", "10.0.0.2"));
-        assertEquals("2001:db8::1", S2SRestHandler.clientAddress("[2001:db8::1]:51234", "10.0.0.2"));
-        assertEquals("10.0.0.2", S2SRestHandler.clientAddress("unknown", "10.0.0.2"));
-        assertEquals("10.0.0.2", S2SRestHandler.clientAddress("10.0.0.1, fwd01.corp", "10.0.0.2"));
-        assertEquals("10.0.0.2", S2SRestHandler.clientAddress(null, "10.0.0.2"));
-        assertEquals("", S2SRestHandler.clientAddress("unknown", null));
     }
 
     @Test

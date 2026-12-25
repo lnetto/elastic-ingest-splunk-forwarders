@@ -43,9 +43,14 @@ public final class S2SHttpSettings {
         }
     }
 
-    /** Allowed tokens as SHA-256 fingerprints, optionally named: "dc1-linux=<sha256 hex>". */
+    /**
+     * Allowed tokens as SHA-256 fingerprints, optionally named: "dc1-linux=<sha256 hex>". Validated here,
+     * not by the settings update consumer: Elasticsearch quotes the whole value a consumer rejects, and a
+     * token put here by mistake would come back in the response.
+     */
     public static final Setting<List<String>> TOKEN_SHA256 = Setting.stringListSetting(
         "splunk_forwarders.token_sha256",
+        TokenRegistry::validate,
         Property.NodeScope,
         Property.Dynamic
     );

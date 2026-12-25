@@ -34,4 +34,43 @@ class TokenRegistryTests {
         assertThrows(IllegalArgumentException.class, () -> TokenRegistry.validate(List.of("not-a-hash")));
         assertThrows(IllegalArgumentException.class, () -> TokenRegistry.validate(List.of("bad name!=" + RequestInfo.sha256(A))));
     }
+
+    private static String messages(Throwable t) {
+        StringBuilder b = new StringBuilder();
+        for (; t != null; t = t.getCause()) {
+            b.append(t.getMessage()).append('\n');
+        }
+        return b.toString();
+    }
+
+    /** A token put in the setting by mistake, in place of its fingerprint, is not sent back in the error (or logged with it). */
+    @Test
+    void rejectedEntryIsNamedByPositionNotQuoted() {
+        for (String secret : List.of(A, "dc1-linux=" + A, "c2VjcmV0L3Rva2VuK3ZhbHVl==", "bad name!=" + RequestInfo.sha256(A))) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> TokenRegistry.validate(List.of(RequestInfo.sha256(B), secret)), secret);
+            assertEquals(false, e.getMessage().contains(secret.substring(0, 8)), e.getMessage()); // nor the part before a '='
+            assertEquals(false, e.getMessage().contains(secret.substring(secret.length() - 8, secret.length() - 2)), e.getMessage());
+            assertEquals(true, e.getMessage().contains("entry 2"), e.getMessage());
+        }
+    }
+
+    /** The same through Elasticsearch's own handling of PUT _cluster/settings, which quotes the value a settings consumer rejects. */
+    @Test
+    void clusterSettingsUpdateDoesNotQuoteARejectedToken() {
+        // as ClusterSettings, which can't be loaded outside a node
+        org.elasticsearch.common.settings.AbstractScopedSettings cs = new org.elasticsearch.common.settings.AbstractScopedSettings(
+            org.elasticsearch.common.settings.Settings.EMPTY, java.util.Set.of(S2SHttpSettings.TOKEN_SHA256),
+            org.elasticsearch.common.settings.Setting.Property.NodeScope) {};
+        cs.addSettingsUpdateConsumer(S2SHttpSettings.TOKEN_SHA256, new TokenRegistry()::set); // as the plugin registers it
+        org.elasticsearch.common.settings.Settings update = org.elasticsearch.common.settings.Settings.builder()
+            .putList("splunk_forwarders.token_sha256", A).build();
+        // what SettingsUpdater runs for the PUT, in its order: validate the settings, then try them on the consumers
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> {
+            cs.validate(update, true);
+            cs.validateUpdate(update);
+        });
+        assertEquals(false, messages(e).contains(A), messages(e));
+        assertEquals(true, messages(e).contains("entry 1"), messages(e));
+    }
 }

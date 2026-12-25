@@ -28,12 +28,21 @@ final class TokenRegistry {
         allowed = Map.copyOf(m);
     }
 
-    /** Rejects a bad PUT _cluster/settings up front. */
+    /**
+     * Rejects a bad PUT _cluster/settings up front. The entry is named by its position, never quoted: a
+     * token put here by mistake, in place of its fingerprint, must not come back in the response or the log.
+     */
     static void validate(List<String> entries) {
-        for (String e : entries) {
-            String[] nv = split(e);
+        for (int i = 0; i < entries.size(); i++) {
+            String[] nv;
+            try {
+                nv = split(entries.get(i));
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("splunk_forwarders.token_sha256: the name of entry " + (i + 1) + " must match " + NAME.pattern());
+            }
             if (SHA256.matcher(nv[1].toLowerCase(Locale.ROOT)).matches() == false) {
-                throw new IllegalArgumentException("splunk_forwarders.token_sha256: [" + nv[1] + "] is not a SHA-256 hex digest");
+                throw new IllegalArgumentException("splunk_forwarders.token_sha256: entry " + (i + 1) + " is not a SHA-256 hex digest "
+                    + "(64 hex characters, optionally name=<digest>)");
             }
         }
     }
@@ -47,7 +56,7 @@ final class TokenRegistry {
         }
         String name = e.substring(0, eq).trim();
         if (NAME.matcher(name).matches() == false) {
-            throw new IllegalArgumentException("splunk_forwarders token name [" + name + "] must match " + NAME.pattern());
+            throw new IllegalArgumentException("splunk_forwarders token name must match " + NAME.pattern());
         }
         return new String[] { name, e.substring(eq + 1).trim() };
     }
